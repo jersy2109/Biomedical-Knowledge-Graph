@@ -76,7 +76,7 @@ This project builds a validated knowledge graph integrating data from 4 authorit
 
 ```bash
 pip install -r requirements.txt
-jupyter notebook KG_ETL_Clean.ipynb
+jupyter notebook KG_ETL.ipynb
 # Output: 8 CSV files in Neo4j_Imports/ (4 node files, 4 edge files)
 ```
 

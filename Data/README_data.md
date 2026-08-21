@@ -1,6 +1,6 @@
 # Data Directory
 
-This directory is **not included in the repository** (see `.gitignore`) because the source files are large (several GB combined) and are freely redistributable from their original providers. To run the ETL pipeline (`KG_ETL_Clean.ipynb`), download the files below into this folder first.
+This directory is **not included in the repository** (see `.gitignore`) because the source files are large (several GB combined) and are freely redistributable from their original providers. To run the ETL pipeline (`KG_ETL.ipynb`), download the files below into this folder first.
 
 ---
 
@@ -45,7 +45,7 @@ This directory is **not included in the repository** (see `.gitignore`) because 
 
 ## Generated Files (created automatically, not downloaded)
 
-These are produced by running `KG_ETL_Clean.ipynb` — you don't need to create them yourself:
+These are produced by running `KG_ETL.ipynb` — you don't need to create them yourself:
 
 - `Data/drugbank_clean.csv` — parsed from the DrugBank XML
 - `Data/pubchem_drugs.csv` — fetched from PubChem API
@@ -59,7 +59,7 @@ These are produced by running `KG_ETL_Clean.ipynb` — you don't need to create 
 2. Download all 3 CTD association files (Chemical-Disease, Chemical-Gene, Gene-Disease)
 3. Download SIDER's `meddra_all_se.tsv`
 4. Place all 4 downloaded files directly in this `Data/` folder using the filenames above
-5. Run `KG_ETL_Clean.ipynb` top to bottom — this generates `drugbank_clean.csv`, `pubchem_drugs.csv`, the Wikidata mapping cache, and all 8 files in `Neo4j_Imports/`
+5. Run `KG_ETL.ipynb` top to bottom — this generates `drugbank_clean.csv`, `pubchem_drugs.csv`, the Wikidata mapping cache, and all 8 files in `Neo4j_Imports/`
 6. Run `Neo4j_Loader.py` against a running Neo4j instance to load the graph
 
 ---
