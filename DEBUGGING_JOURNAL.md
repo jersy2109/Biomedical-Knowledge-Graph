@@ -130,6 +130,117 @@ ctd_cd_direct['rel_type'] = ctd_cd_direct['DirectEvidence'].apply(
 
 ---
 
+## Issue 8: Python Node2Vec Implementation Impractically Slow at Scale
+
+**Symptom:** Prototyping Node2Vec in a NetworkX + `node2vec` (Python package) notebook on a 200-drug subsample (~22K nodes) took over 40 minutes just for walk generation — before Word2Vec training had even started. Extrapolating to the full 50,300-node graph made this approach infeasible.
+
+**Root Cause:** The Python `node2vec` package's multiprocessing (`workers` parameter) did not effectively parallelize on Windows in this environment, and the pure-Python walk generation is inherently much slower than a compiled, purpose-built implementation.
+
+**Fix:** Used the exploration notebook only to understand Node2Vec's mechanics (inspecting raw walks, confirming the bipartite Chemical↔Gene alternation pattern), then switched to Neo4j's native Graph Data Science (GDS) plugin for the actual production run. GDS computed Node2Vec embeddings for the **entire** 50,300-node, 456,831-edge graph in 492 milliseconds — roughly a 5,000x+ speedup over the partial Python prototype, with zero custom parallelization code required.
+
+**Lesson:** Prototyping an algorithm in a general-purpose Python library is valuable for understanding mechanics, but is not a substitute for using a purpose-built, optimized implementation at production scale — especially for graph algorithms, where compiled, natively-parallelized engines (Neo4j GDS, in this case) can differ from naive Python implementations by several orders of magnitude, not a modest constant factor.
+
+---
+
+## Issue 9: Similarity Search — Pulling All Drugs' Profiles Before Scoring (27 Minutes)
+
+**Symptom:** `find_similar_drugs()` (comparing one drug against all others using text embedding + graph-structural Jaccard signals) took approximately 27 minutes end to end.
+
+**Root Cause:** The original implementation pulled full relationship profiles (genes, side effects, diseases, both embeddings) for **all ~11,764 other chemicals** before scoring any of them — even though only the top-N most similar would ultimately be reported. Every candidate paid the full cost of a three-relationship-type fetch, regardless of whether it had any realistic chance of ranking in the final results.
+
+**Fix:** Created two native Neo4j vector indexes on the embedding properties:
+```cypher
+CREATE VECTOR INDEX chemical_text_embedding IF NOT EXISTS
+FOR (c:Chemical) ON (c.embedding)
+OPTIONS {indexConfig: {`vector.dimensions`: 384, `vector.similarity_function`: 'cosine'}}
+```
+and used `db.index.vector.queryNodes(...)` to get a fast shortlist of candidates by embedding similarity **first** (milliseconds, via Neo4j's HNSW-based approximate nearest neighbor search), then only pulled full relationship profiles for that much smaller shortlist (~300 candidates) rather than all ~11,764.
+
+**Result:** Candidate discovery dropped from ~26.5 minutes to under 1 second.
+
+**Lesson:** When a scoring function needs to rank many candidates but only report the top few, avoid paying the full per-candidate data-fetch cost for candidates that will almost certainly be discarded — narrow the candidate pool cheaply first (via an index built for exactly this purpose), then do expensive work only on the survivors.
+
+---
+
+## Issue 10: Even a Small Candidate Shortlist Was Still Slow — Cross-Product Explosion
+
+**Symptom:** After fixing Issue 9, fetching full profiles for just 335 shortlisted candidates still took 324 seconds — disproportionate for such a small set, and the same query shape had worked quickly elsewhere in the project.
+
+**Investigation:** Ran `PROFILE` on the actual query in Neo4j Browser against a 10-drug test batch. The plan reported **62,991,636 total database accesses** for only 10 chemicals.
+
+**Root Cause:** The query combined three `OPTIONAL MATCH` clauses (`TARGETS`, `HAS_SIDE_EFFECT`, `TREATS`) against the same node, aggregating all three with `COLLECT(DISTINCT ...)` only at the very end:
+```cypher
+MATCH (c:Chemical) WHERE c.pubchem_id_pc IN $ids
+OPTIONAL MATCH (c)-[:TARGETS]->(g:Gene)
+OPTIONAL MATCH (c)-[:HAS_SIDE_EFFECT]->(s:SideEffect)
+OPTIONAL MATCH (c)-[:TREATS]->(d:Disease)
+RETURN c.pubchem_id_pc as id, COLLECT(DISTINCT g.GeneID) as genes, ...
+```
+This lets Cypher build a **cross-product** internally — every combination of (gene × side effect × disease) per chemical — before collapsing it back down at the very end. For a well-connected drug with, say, 50 gene targets, 30 side effects, and 10 treated diseases, that single chemical alone contributes 50 × 30 × 10 = 15,000 intermediate rows before aggregation. Across 10 well-studied drugs, this compounds into tens of millions of database accesses even though the final output (a handful of short lists per drug) is small.
+
+**Fix:** Inserted intermediate `WITH` clauses between each `OPTIONAL MATCH`, aggregating each relationship type immediately before the next expansion begins:
+```cypher
+MATCH (c:Chemical) WHERE c.pubchem_id_pc IN $ids
+OPTIONAL MATCH (c)-[:TARGETS]->(g:Gene)
+WITH c, COLLECT(DISTINCT g.GeneID) as genes
+OPTIONAL MATCH (c)-[:HAS_SIDE_EFFECT]->(s:SideEffect)
+WITH c, genes, COLLECT(DISTINCT s.name) as side_effects
+OPTIONAL MATCH (c)-[:TREATS]->(d:Disease)
+RETURN c.pubchem_id_pc as id, genes, side_effects, COLLECT(DISTINCT d.umls_cui) as diseases
+```
+Each `WITH` collapses back to one row per chemical **before** the next relationship type is traversed, so no cross-product can ever form between relationship types. Applied identically to both the single-target-drug profile query and the candidate-shortlist profile query, since both shared the same flawed shape.
+
+**Result:** The 335-candidate fetch dropped from 324 seconds to 0.43 seconds — with byte-for-byte identical output, confirming this was purely a performance fix, not a correctness change.
+
+**Lesson:** A slow query with a small final result set does not mean the bottleneck is proportional to that result size — always check *intermediate* row counts via `PROFILE`, not just final output size, when multiple relationship expansions are combined in one query. This was also a case of **two independently-caused bottlenecks in the same function**: fixing Issue 9 (candidate discovery volume) fully masked Issue 10 (per-node expansion cost) until tested at the next scale — the second bug only became visible once the first was already fixed.
+
+---
+
+## Issue 11: Embedding-Only Shortlisting Could Silently Miss Genuinely Similar Drugs
+
+**Symptom:** Not a crash or a wrong number — a **recall gap** noticed during review, not automated testing. The similarity shortlist (Issue 9's fix) was built entirely from the two embedding vector indexes (text + structural). This means a drug with **zero embedding similarity but strong direct graph overlap** — e.g., sharing 8 of 10 target genes with the query drug — could be excluded from consideration entirely, because the shortlist step never looked at genes/side-effects/diseases at all, only embeddings.
+
+**Root Cause:** Embedding similarity and graph (Jaccard) similarity measure genuinely different things and are not guaranteed to agree. A drug could rank far outside the embedding top-300 while still being a strong match on shared genes, side effects, or treated diseases — the two signals were being used only for *scoring* those that made the shortlist, not for *building* the shortlist itself.
+
+**Fix:** Added a third candidate source — direct graph overlap — alongside the two embedding-based ANN searches, unioning all three into one candidate set:
+```cypher
+MATCH (target:Chemical {pubchem_id_pc: $id})-[:TARGETS]->(g:Gene)<-[:TARGETS]-(other:Chemical)
+RETURN DISTINCT other.pubchem_id_pc as id
+```
+(and equivalently for `HAS_SIDE_EFFECT` and `TREATS`). Run as three **independent** queries rather than one combined query with three `OPTIONAL MATCH` clauses — see Issue 12 for why the combined version caused a separate memory failure.
+
+**Verification:** For Metformin, this added **1,570 additional candidates** beyond the 335 found by embeddings alone (300 text + 38 structural), for 1,788 total unique candidates. The new candidate pool changed the actual top-10 results — Fenofibrate and Losartan entered the top 10 with meaningful `diseases`/`genes` Jaccard scores, having been completely absent from the embedding-only shortlist.
+
+**Lesson:** When narrowing a large search space with a fast proxy signal (embeddings, in this case) before applying a more expensive/accurate scoring method, explicitly check whether the proxy signal could disagree with the final scoring criteria — and if so, whether it could exclude legitimate results rather than just rank them lower. A performance optimization that also silently changes *which* results are possible, not just how fast they're found, deserves the same scrutiny as a correctness bug.
+
+---
+
+## Issue 12: Combined Graph-Overlap Query Exhausted Neo4j's Transaction Memory
+
+**Symptom:** Immediately after implementing Issue 11's fix as a single query combining three `OPTIONAL MATCH` overlap patterns with list concatenation, running it against Metformin (a well-connected "hub" drug) crashed with:
+```
+neo4j.exceptions.TransientError: MemoryPoolOutOfMemoryError
+The allocation of an extra 2.0 MiB would use more than the limit 716.8 MiB.
+```
+
+**Root Cause:** Unlike Issue 10's fix (which staged simple 1-hop expansions with `WITH`), the graph-overlap query in Issue 11 used **2-hop-out-and-back patterns** (`target → gene ← other_chemical`). For a hub drug like Metformin, a single one of these patterns can already produce tens of thousands of matching rows, since common genes are shared by hundreds of other drugs. The original combined-query version compounded this by concatenating three such large lists (`COLLECT(...) + COLLECT(...) + COLLECT(...)`) before unwinding them — holding multiple large intermediate lists in memory simultaneously within one transaction.
+
+**Fix:** Split the single combined query into **three fully independent queries**, each returning only `DISTINCT` IDs for one relationship type, with each query's memory released before the next one starts:
+```python
+result = session.run("""
+    MATCH (target:Chemical {pubchem_id_pc: $id})-[:TARGETS]->(g:Gene)<-[:TARGETS]-(other:Chemical)
+    RETURN DISTINCT other.pubchem_id_pc as id
+""", id=target['id'])
+overlap_ids.update(r['id'] for r in result)
+# ...repeated independently for HAS_SIDE_EFFECT and TREATS
+```
+
+**Result:** Completed successfully — 1,570 overlap candidates found for Metformin with no memory error, total shortlist time 0.54 seconds.
+
+**Lesson:** `WITH`-staging (Issue 10) prevents cross-products *between* relationship types, but does not bound the size of any *single* expansion — a 2-hop "shared neighbor" pattern on a high-degree node can independently be very large regardless of staging. When a query touches a node known to be a graph hub, consider running each relationship-type expansion as a fully separate query rather than combining them, even when each one individually looks simple.
+
+---
+
 ## Summary: What This Debugging Process Demonstrates
 
 | Skill | Where Demonstrated |
@@ -141,5 +252,11 @@ ctd_cd_direct['rel_type'] = ctd_cd_direct['DirectEvidence'].apply(
 | Root-causing an anomaly through elimination (nodes → edges → labels) | Issue 6 |
 | Recognizing when two numbers matching exactly is a clue, not a coincidence | Issue 6 |
 | Codebase hygiene — catching dead/duplicate logic before it causes real bugs | Issue 7 |
+| Choosing a purpose-built tool over a general-purpose library at scale | Issue 8 |
+| Narrowing a search space cheaply before doing expensive per-candidate work | Issue 9 |
+| Using `PROFILE` to distinguish "small final result" from "small actual cost" | Issue 10 |
+| Recognizing that two bottlenecks can stack, and fixing one can mask another | Issue 10 |
+| Questioning whether a performance optimization silently changes correctness/recall, not just speed | Issue 11 |
+| Recognizing that query staging techniques don't uniformly solve every shape of query cost | Issue 12 |
 
 Every one of these issues was caught **before** the interview demo by treating unexpected numbers as signals worth chasing down rather than results to accept at face value — the same standard applied to a production data pipeline.

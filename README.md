@@ -9,8 +9,9 @@ This project builds a validated knowledge graph integrating data from 4 authorit
 - **Drug Safety Analysis:** Identify side effects, drug-disease relationships, and adverse signals
 - **Mechanism Discovery:** Understand how drugs target genes and how genes associate with diseases
 - **Multi-hop Querying:** Find indirect relationships (e.g., "What drugs target genes associated with Disease X?")
+- **Drug Similarity Search:** Find drugs similar to a given drug using a combination of semantic (text), structural (graph position), and direct overlap (shared genes/side-effects/diseases) signals
 
-**Tech Stack:** Python • Pandas • Neo4j • Cypher
+**Tech Stack:** Python • Pandas • Neo4j • Cypher • Sentence-Transformers • Neo4j Graph Data Science (Node2Vec, vector indexes)
 
 ---
 
@@ -32,6 +33,38 @@ This project builds a validated knowledge graph integrating data from 4 authorit
 | Gene-Disease (`ASSOCIATED_WITH`) | 34,252 |
 | **Total Relationships** | **616,482** |
 
+### Embeddings & Similarity Search
+
+Two embedding types are computed and stored directly as Chemical node properties via `Embeddings.py`:
+
+| Property | Method | Dimensions | Purpose |
+|---|---|---|---|
+| `embedding` | Sentence-Transformers (`all-MiniLM-L6-v2`) | 384 | Semantic similarity from drug name/description/mechanism text |
+| `structural_embedding` | Node2Vec (Neo4j GDS, fixed seed=42) | 128 | Structural similarity from graph position (shared gene targets) |
+
+Chemicals with no `TARGETS` relationship receive a meaningless structural embedding (no walks can reach them) and are flagged with `has_structural_embedding: false` so similarity queries can exclude them. Of 11,765 chemicals, 1,325 (~11%) have at least one `TARGETS` edge and a meaningful structural embedding.
+
+`Embeddings.py` also creates two **native Neo4j vector indexes** on these properties, enabling fast (sub-second) approximate nearest-neighbor search instead of comparing every drug pair manually.
+
+`Similarity.py` combines three signals into one similarity score for a queried drug:
+1. Text embedding cosine similarity (via vector index)
+2. Structural embedding cosine similarity (via vector index)
+3. Jaccard overlap on shared genes, side effects, and treated diseases (via direct graph traversal)
+
+Candidates are drawn from **three sources** (text embedding ANN, structural embedding ANN, and direct graph overlap) and unioned before scoring — relying on embeddings alone can silently miss drugs with strong graph overlap that happen to rank outside the embedding top-K. See `DEBUGGING_JOURNAL.md` (Issues 9–12) for the full performance and correctness story behind this design, including a ~27-minute-to-~3-second optimization.
+
+**Example** — drugs most similar to Metformin (validated output):
+
+| Rank | Drug | Score |
+|---|---|---|
+| 1 | Sitagliptin | 0.265 |
+| 2 | Glyburide | 0.241 |
+| 3 | Pioglitazone | 0.239 |
+| 4 | Glipizide | 0.229 |
+| 5 | Fenofibrate | 0.229 |
+
+All top results are real, clinically-recognized diabetes medications (sulfonylureas, DPP-4 inhibitors, thiazolidinediones) — confirming the combined signal produces biologically meaningful results, not noise.
+
 ---
 
 ## 🏗️ Project Structure
@@ -41,8 +74,10 @@ This project builds a validated knowledge graph integrating data from 4 authorit
 ├── README.md                          # This file
 ├── ONTOLOGY.md                        # Formal ontology documentation
 ├── DEBUGGING_JOURNAL.md               # Issues encountered, root causes, fixes
-├── KG_ETL.ipynb                 # ETL pipeline (data extraction & cleaning)
+├── KG_ETL.ipynb                       # ETL pipeline (data extraction & cleaning)
 ├── Neo4j_Loader.py                    # Script to load CSVs to Neo4j
+├── Embeddings.py                      # Text + structural embeddings, vector indexes
+├── Similarity.py                      # Combined drug similarity search
 ├── Queries.cypher                     # 6 core competency questions + advanced queries
 ├── requirements.txt                   # Python dependencies
 ├── Data/
@@ -71,6 +106,8 @@ This project builds a validated knowledge graph integrating data from 4 authorit
 
 - **Python 3.8+** — see `requirements.txt`
 - **Neo4j Desktop** or **Neo4j Community Server** (4.4+)
+- **Neo4j Graph Data Science (GDS) plugin** — required for Node2Vec structural embeddings. Install via Neo4j Desktop's Plugins tab on your database (Graph Data Science → Install), or see [Neo4j GDS docs](https://neo4j.com/docs/graph-data-science/) for server installations.
+- **Neo4j vector index support** — included in modern Neo4j versions (used for fast similarity search); no separate plugin needed beyond a reasonably current Neo4j version.
 
 ### 1. Extract & Transform Data
 
@@ -90,7 +127,23 @@ Open **Neo4j Desktop** → create/start a local database → note the connection
 python Neo4j_Loader.py --uri bolt://localhost:7687 --user neo4j --password password
 ```
 
-### 4. Query the Graph
+### 4. Generate Embeddings & Vector Indexes
+
+```bash
+python Embeddings.py
+```
+
+This computes text embeddings (Sentence-Transformers), structural embeddings (Node2Vec via GDS), flags chemicals without meaningful structural embeddings, and creates the two vector indexes used by similarity search. Takes a few minutes end to end (text embedding is the slowest step; GDS Node2Vec itself runs in under a second).
+
+### 5. Run a Similarity Search
+
+```bash
+python Similarity.py
+```
+
+Runs a demo search (drugs similar to Metformin by default — edit `drug_name` in the `__main__` block to try another drug) and prints a ranked table with a per-signal score breakdown. Typical runtime: 2–6 seconds depending on how connected the queried drug is in the graph.
+
+### 6. Query the Graph Directly
 
 Open **Neo4j Browser** (`http://localhost:7474`) and run queries from `Queries.cypher`, e.g.:
 
@@ -103,7 +156,7 @@ RETURN s.name LIMIT 10
 
 ## 📋 Competency Questions
 
-The ontology is designed to answer 6 core questions, all validated against the live graph with real drug data:
+The ontology is designed to answer 6 core questions, all validated against the live graph with real drug data (a 7th, similarity search, is covered by `Similarity.py` rather than a single Cypher query):
 
 1. **"What are the side effects of Drug X?"**
    ```cypher
@@ -143,6 +196,11 @@ The ontology is designed to answer 6 core questions, all validated against the l
          (c)-[:CAUSES]->(d)
    RETURN c.name, d.umls_cui
    LIMIT 20
+   ```
+
+7. **"What drugs are most similar to Drug X overall?"** (combined semantic + structural + graph signal — see `Similarity.py`)
+   ```bash
+   python Similarity.py  # edit drug_name in __main__, or call find_similar_drugs() directly
    ```
 
 See `Queries.cypher` for the full set (6 core + advanced exploration queries).
@@ -188,14 +246,17 @@ See `Queries.cypher` for the full set (6 core + advanced exploration queries).
 - Disease identity normalized (MeSH → UMLS CUI via Wikidata SPARQL, cached locally)
 - Chemical-Disease relationships restricted to direct evidence only (not inferred)
 - Multi-evidence relationships (same drug-gene or gene-disease pair, multiple studies) aggregated into list properties rather than creating misleading duplicate edges or silently losing data to `MERGE`
+- Similarity search combines embedding-based and graph-overlap-based candidate discovery specifically to avoid a recall gap embeddings alone would introduce (see `DEBUGGING_JOURNAL.md` Issue 11)
 
 ⚠️ **Limitations:**
 - ~29% of DrugBank drugs (4,816 of 16,581) could not be matched to a PubChem ID and are excluded (e.g., Aspirin failed the PubChem API fetch step)
 - SIDER reflects a snapshot of FDA label data, not continuously live
 - CTD "direct evidence" reflects literature curation, not clinical practice guidelines
 - Gene-disease associations are frequently correlative, not proven causal
+- Only ~11% of chemicals have a meaningful structural (Node2Vec) embedding, since it depends on having at least one `TARGETS` relationship
+- Vector index search (ANN/HNSW) is approximate, not exact, by design
 
-See `DEBUGGING_JOURNAL.md` for the full list of data quality issues discovered during development, how each was diagnosed, and how each was resolved — including a significant relationship-mislabeling bug that was caught before the final load.
+See `DEBUGGING_JOURNAL.md` for the full list of data quality and performance issues discovered during development, how each was diagnosed, and how each was resolved — including a significant relationship-mislabeling bug and a two-stage similarity search performance investigation (27 minutes → ~3 seconds).
 
 ---
 
@@ -219,9 +280,21 @@ LOAD (8 CSV files → Neo4j)
 ├─ 4 node files: Chemical, Gene, Disease, SideEffect
 └─ 4 edge files: TARGETS, TREATS/CAUSES, HAS_SIDE_EFFECT, ASSOCIATED_WITH
         ↓
+EMBED (Embeddings.py)
+├─ Text embeddings (Sentence-Transformers, all 11,765 Chemicals)
+├─ Structural embeddings (Node2Vec via Neo4j GDS, ~0.5s for entire graph)
+├─ Flag chemicals lacking meaningful structural embeddings
+└─ Create 2 native vector indexes for fast similarity search
+        ↓
+SIMILARITY SEARCH (Similarity.py)
+├─ Build candidate shortlist: text ANN + structural ANN + direct graph overlap
+├─ Score shortlist: text cosine + structural cosine + Jaccard (genes/side-effects/diseases)
+└─ Return ranked top-N with full score breakdown
+        ↓
 VERIFY
 ├─ Post-load label-pair breakdown queries confirm correct typing
-└─ All 6 competency questions tested against live graph with real drug data
+├─ All 6 competency questions tested against live graph with real drug data
+└─ Similarity search validated against Metformin — biologically correct results, ~3s runtime
 ```
 
 ---
@@ -249,15 +322,24 @@ RETURN c.name, g.GeneSymbol, COUNT(*) as target_count
 ORDER BY target_count DESC LIMIT 20
 ```
 
+### Find Drugs Similar to a Given Drug
+```python
+from neo4j import GraphDatabase
+from similarity import find_similar_drugs, print_results
+
+driver = GraphDatabase.driver("bolt://localhost:7687", auth=("neo4j", "password"))
+results = find_similar_drugs(driver, "Ibuprofen", top_n=10)
+print_results("Ibuprofen", results)
+driver.close()
+```
+
 ---
 
 ## 🔧 Roadmap
 
-**Phase 2 — Local Embeddings + Semantic Search:**
-Sentence-Transformers (free, offline, no API costs) for drug similarity search.
-
 **Phase 3 — Advanced ML:**
-Link prediction to discover new drug-disease associations from graph structure.
+- Link prediction (Adamic-Adar scoring, or a simple classifier over Node2Vec embedding distance) to discover new drug-disease associations from graph structure
+- Community detection (Louvain) to reveal natural drug clusters without predefined categories
 
 **Phase 4 — Local LLM Integration:**
 Ollama + Mistral for natural-language-to-Cypher query translation (GraphRAG pattern), fully offline — no external API dependency, no cost, reproducible demo.
@@ -282,8 +364,9 @@ See individual source documentation for usage restrictions.
 2. Kim, S., et al. (2019). **PubChem 2019 Update.** _Nucleic Acids Research_, 47(D1), D1102-D1109.
 3. Davis, A. P., et al. (2021). **The Comparative Toxicogenomics Database (CTD).** _Nucleic Acids Research_, 49(D1), D1138-D1147.
 4. Kuhn, M., et al. (2016). **The SIDER Database of Drugs and Side Effects.** _Nucleic Acids Research_, 44(D1), D1075-D1079.
+5. Grover, A., & Leskovec, J. (2016). **node2vec: Scalable Feature Learning for Networks.** _KDD_.
 
 ---
 
 **Last Updated:** August 2026
-**Status:** Data validated, all relationship types verified against live graph
+**Status:** Data validated, all relationship types verified against live graph; similarity search validated for correctness and performance
